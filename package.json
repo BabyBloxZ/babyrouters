@@ -1,0 +1,13 @@
+{
+  "name": "babyrouters",
+  "private": true,
+  "description": "9Router deployment on Wispbyte (Node 22)",
+  "dependencies": {
+    "9router": "latest",
+    "better-sqlite3": "^13.2.0"
+  },
+  "allowScripts": {
+    "9router": true,
+    "better-sqlite3": true
+  }
+}

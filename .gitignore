@@ -1,0 +1,7 @@
+node_modules/
+.9router/
+data/
+.env
+*.sqlite
+*.db
+*.log
