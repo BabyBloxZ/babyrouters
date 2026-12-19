@@ -44,7 +44,7 @@ Open `/home/container/startup.sh` and set your own values in the `export` block
 (see [section 2](#2-startupsh)). At minimum change:
 
 - `INITIAL_PASSWORD` — your dashboard password
-- `JWT_SECRET` — a random 32-byte hex string (`openssl rand -hex 32`)
+- `JWT_SECRET` — a random 32-byte hex string (see [Generating `JWT_SECRET`](#generating-jwt_secret))
 - `BASE_URL` — your public URL
 - `DATA_DIR` — keep the default unless you know what you are doing
 
@@ -128,6 +128,46 @@ exec /usr/local/bin/node --max-old-space-size=6144 \
 | `JWT_SECRET` | 32-byte hex | session signing key |
 | `REQUIRE_API_KEY` | `true` | reject `/v1` requests without a valid key |
 | `BASE_URL` | `https://your-domain.example.com` | public URL used for links/callbacks |
+
+### Generating `JWT_SECRET`
+
+`JWT_SECRET` signs the dashboard session cookie (`auth_token`). It must be a random
+32-byte value in hex (64 characters). Pick **one** of these:
+
+```bash
+# openssl (Termux, Linux, macOS)
+openssl rand -hex 32
+
+# node (any machine with Node 18+)
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+
+# python (if that is what you have)
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Example output (do not use this one, generate your own):
+
+```
+9f2c1a7be4d05c38a6b1e9f0d4c7a2538e6b1d0f9a4c7e2b5d8f1a3c6e9b0d47
+```
+
+Then paste it into `startup.sh`:
+
+```bash
+export JWT_SECRET=9f2c1a7be4d05c38a6b1e9f0d4c7a2538e6b1d0f9a4c7e2b5d8f1a3c6e9b0d47
+```
+
+Notes:
+
+- If `JWT_SECRET` is left unset, 9router generates one itself and stores it in
+  `<DATA_DIR>/jwt-secret` (mode `0600`) and reuses it. Setting it explicitly just makes
+  the value predictable across redeploys.
+- Changing `JWT_SECRET` later invalidates every existing session — you will have to log
+  in again. Your providers, API keys and combos are untouched.
+- Never commit the real value. The repo only carries the placeholder example above.
+- Do not use a short or guessable string: the old default
+  `9router-default-secret-change-me` is a known CVE (CVE-2026-49352) — anyone with it can
+  forge a login token.
 
 If you change `DATA_DIR`, change `NODE_PATH` to match — otherwise `better-sqlite3`
 is not found and the server falls back to `node:sqlite`.
@@ -241,3 +281,4 @@ ignored by git, so it is never pushed to the repo.
 | Login says *"Default password must be changed"* | no stored hash and `INITIAL_PASSWORD` unset | set it in `startup.sh` |
 | Password rejected after changing it in dashboard | hash exists, `INITIAL_PASSWORD` is ignored | reset (section 4) or use the new password |
 | Dashboard shows empty data after deploy | `DATA_DIR` points to a new folder | point it back at the old `.9router` |
+| Logged out of every device after restart | `JWT_SECRET` changed | expected; log in again |
