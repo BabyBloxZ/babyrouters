@@ -3,12 +3,21 @@
 Deployment of [9Router](https://github.com/decolua/9router) (npm `9router`, Node 22) on Wispbyte,
 running the bundled Next.js server directly instead of the interactive CLI launcher.
 
+On top of the plain install it adds a small outbound-proxy layer (some AI providers reject
+requests from shared datacenter IPs), a boot-time patch that widens 9router's cooldowns for
+exhausted free accounts, and a sync script that imports the proxy list into 9router's own
+Proxy Pools table.
+
 ## Contents
 
 ```
-package.json            # deps + npm 12 allowScripts policy
-startup.sh              # the whole boot: deps, env, node server.js
-scripts/reset-password.sh   # clears the stored dashboard password hash
+package.json              # deps + npm 12 allowScripts policy
+startup.sh                # the whole boot: deps, patch, proxy sync, rotator, node server.js
+proxies.txt               # your outbound proxies (example values only in this repo)
+proxy-rotator.js          # local HTTP/CONNECT proxy -> forwarding through the proxies.txt pool
+sync-proxies-to-db.js     # imports proxies.txt into 9router's proxyPools table (idempotent)
+patch-9router.js          # widens 9router cooldowns (exhausted free quota / 429 backoff)
+scripts/reset-password.sh # clears the stored dashboard password hash
 .gitignore
 ```
 
@@ -33,15 +42,25 @@ Put these in `/home/container` (panel → File, or SFTP):
 ```
 /home/container/package.json
 /home/container/startup.sh
+/home/container/proxies.txt
+/home/container/proxy-rotator.js
+/home/container/sync-proxies-to-db.js
+/home/container/patch-9router.js
 /home/container/scripts/reset-password.sh
 ```
 
 Delete any leftover `*.zip` from the upload — it is not needed at runtime.
 
-### 1.2 Edit `startup.sh`
+### 1.2 Edit `proxies.txt` and `startup.sh`
 
-Open `/home/container/startup.sh` and set your own values in the `export` block
-(see [section 2](#2-startupsh)). At minimum change:
+`proxies.txt` — one proxy per line, `host:port:user:pass` (see [section 3](#3-outbound-proxies--proxies-sync--rotator)):
+
+```
+p.webshare.io:80:your-rotate-user:your-rotate-password
+```
+
+`startup.sh` — set your own values in the `export` block (see [section 2](#2-startupsh)).
+At minimum change:
 
 - `INITIAL_PASSWORD` — your dashboard password
 - `JWT_SECRET` — a random 32-byte hex string (see [Generating `JWT_SECRET`](#generating-jwt_secret))
@@ -53,7 +72,7 @@ Open `/home/container/startup.sh` and set your own values in the `export` block
 Panel → Startup → replace the whole default command with:
 
 ```bash
-if [[ -d .git ]] && [[ {{AUTO_UPDATE}} == "1" ]]; then git pull; fi; /bin/bash /home/container/startup.sh
+if [[ -d .git ]] && [[ ${AUTO_UPDATE} == "1" ]]; then git pull; fi; /bin/bash /home/container/startup.sh
 ```
 
 The default egg command (`node /home/container/{{JS_FILE}}`) does **not** work: `{{JS_FILE}}`
@@ -61,12 +80,15 @@ is not `node_modules/9router/app/server.js`, and none of the env vars would be s
 
 ### 1.4 Start and log in
 
-Start the server, wait for the log line:
+Start the server, wait for the log lines:
 
 ```
+[patch] done: repaired=0 patched=0 already=9 candidates=9
+[syncproxy] done: added=1 skipped=0
+[rotator] listening on http://127.0.0.1:8899
+[rotator] fixed proxies: 1/1 passed TLS check
+[rotator] selftest #1 http:HTTP/1.1 200 OK
 ▲ Next.js 16.x.x
-- Local:   http://localhost:<port>
-- Network: http://0.0.0.0:<port>
 [DB] Driver: better-sqlite3 | file: /home/container/.9router/db/data.sqlite
 ```
 
@@ -81,7 +103,8 @@ Then open `BASE_URL` (or `http://<host>:<port>/dashboard`) and log in with
 
 ## 2. `startup.sh`
 
-The script does everything in one place: install deps → export env → exec the server.
+The script does everything in one place: install deps → patch 9router → import proxies →
+start the rotator → exec the server.
 
 Example `startup.sh` (values below are **examples only**, replace them):
 
@@ -90,6 +113,9 @@ Example `startup.sh` (values below are **examples only**, replace them):
 # Wispbyte startup script — runs 9router's Next.js server directly (no TUI menu)
 
 cd /home/container || exit 1
+
+# no core dumps (a Node crash can leave core.<pid> files eating disk)
+ulimit -c 0
 
 # optional extra npm packages from the panel
 if [[ -n "${NODE_PACKAGES}" ]]; then
@@ -111,6 +137,22 @@ export REQUIRE_API_KEY=true
 export BASE_URL=https://your-domain.example.com
 export NODE_PATH=/home/container/.9router/runtime/node_modules:/home/container/node_modules/9router/app/node_modules
 
+# widen 9router cooldowns so exhausted free keys are not retried every few minutes
+/usr/local/bin/node /home/container/patch-9router.js || true
+
+# outbound traffic through the proxy pool (provider blocks shared datacenter IPs)
+export ROTATOR_PROXY_FILE=/home/container/proxies.txt
+export NO_PROXY=localhost,127.0.0.1,::1,.your-domain.example.com
+export HTTP_PROXY=http://127.0.0.1:8899
+export HTTPS_PROXY=http://127.0.0.1:8899
+export NODE_USE_ENV_PROXY=1
+# import proxies.txt into 9router's own proxyPools table (idempotent)
+/usr/local/bin/node /home/container/sync-proxies-to-db.js || true
+# rotator itself must reach the proxy list directly (no self-proxy loop)
+env -u HTTP_PROXY -u HTTPS_PROXY -u NODE_USE_ENV_PROXY /usr/local/bin/node /home/container/proxy-rotator.js &
+# give the rotator time to TLS-check the proxies before 9router starts calling out
+sleep 8
+
 exec /usr/local/bin/node --max-old-space-size=6144 \
   /home/container/node_modules/9router/app/server.js
 ```
@@ -128,6 +170,10 @@ exec /usr/local/bin/node --max-old-space-size=6144 \
 | `JWT_SECRET` | 32-byte hex | session signing key |
 | `REQUIRE_API_KEY` | `true` | reject `/v1` requests without a valid key |
 | `BASE_URL` | `https://your-domain.example.com` | public URL used for links/callbacks |
+| `HTTP_PROXY` / `HTTPS_PROXY` | `http://127.0.0.1:8899` | point Node/undici at the local rotator |
+| `NO_PROXY` | `localhost,127.0.0.1,::1,.your-domain.example.com` | keep local + own-domain traffic direct |
+| `NODE_USE_ENV_PROXY` | `1` | makes Node's built-in `fetch` (undici) honour the proxy vars |
+| `ROTATOR_PROXY_FILE` | `/home/container/proxies.txt` | proxy list for `proxy-rotator.js` and `sync-proxies-to-db.js` |
 
 ### Generating `JWT_SECRET`
 
@@ -174,12 +220,101 @@ is not found and the server falls back to `node:sqlite`.
 
 ---
 
-## 3. Startup command
+## 3. Outbound proxies — `proxies.txt`, sync, rotator
+
+Some upstream providers reject requests from shared datacenter IPs (HTTP 403). The stack here
+sends outgoing provider calls through a proxy list:
+
+```
+9router (undici fetch)  ──HTTPS_PROXY──▶  proxy-rotator.js (127.0.0.1:8899)  ──▶  proxy in proxies.txt
+```
+
+### 3.1 `proxies.txt`
+
+One entry per line. Blank lines and `#` comments are ignored.
+
+```
+# host:port:user:pass
+p.webshare.io:80:your-rotate-user:your-rotate-password
+# host:port (no auth)
+10.0.0.5:8080
+# or a full URL
+http://user:pass@10.0.0.6:8080
+```
+
+A **rotating endpoint** (one host that rotates the exit IP per request, e.g. `p.webshare.io:80`
+with a `-rotate` username) is recommended: the file never needs editing when the provider
+swaps its IP pool.
+
+With several entries the rotator does **round-robin** — consecutive requests leave through
+different proxies, so per-IP rate limits are spread out.
+
+### 3.2 `proxy-rotator.js`
+
+A tiny local HTTP proxy (HTTP + `CONNECT`):
+
+- listens on `127.0.0.1:8899` (override with `ROTATOR_PORT`), no auth needed from localhost
+- reads the proxy list from `ROTATOR_PROXY_FILE`, reloads it on every refresh (`ROTATOR_REFRESH_MS`, default 10 min)
+- on boot (and on every refresh) does a real TLS handshake through each proxy and drops any
+  that fail or MITM the traffic (self-signed cert)
+- a proxy that fails a tunnel goes into a cooldown (`ROTATOR_COOLDOWN_MS`, default 60 s)
+- every `CONNECT` tries up to `ROTATOR_ATTEMPTS` proxies (default 6) before returning 502
+- logs `[rotator] fixed proxies: N/M passed TLS check`, `[rotator] selftest #1 http:HTTP/1.1 200 OK`
+  and a heartbeat `[rotator] pool=N ok=X fail=Y` every minute
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ROTATOR_PROXY_FILE` | `/home/container/proxies.txt` | proxy list path |
+| `ROTATOR_HOST` / `ROTATOR_PORT` | `127.0.0.1` / `8899` | listen address |
+| `ROTATOR_TEST_TARGET` | `www.google.com:443` | host used for the TLS check |
+| `ROTATOR_TEST_TIMEOUT` | `12000` | per-proxy check timeout (ms) |
+| `ROTATOR_REFRESH_MS` | `600000` | list reload + re-check interval |
+| `ROTATOR_COOLDOWN_MS` | `60000` | skip time after a failed tunnel |
+| `ROTATOR_ATTEMPTS` | `6` | proxies tried per incoming connection |
+| `ROTATOR_PROXIES` | empty | fallback inline list (`host:port:user:pass,...`) when the file is missing |
+
+Important: the rotator process is started with `env -u HTTP_PROXY -u HTTPS_PROXY -u NODE_USE_ENV_PROXY`,
+otherwise it would try to reach its own proxy list through itself.
+
+### 3.3 `sync-proxies-to-db.js`
+
+9router also has its own Proxy Pools page (SQLite table `proxyPools`, row shape
+`id, isActive, testStatus, data(JSON), createdAt, updatedAt`). This script runs on boot,
+reads `proxies.txt`, converts each line to `http://user:pass@host:port` and inserts the ones
+that are not there yet (duplicates are skipped):
+
+```json
+{ "name": "p.webshare.io", "url": "http://user:pass@p.webshare.io:80", "noProxy": "localhost,127.0.0.1,.internal", "strict": true, "active": true }
+```
+
+It logs `[syncproxy] done: added=N skipped=M`. A pool row is only used by 9router after it is
+bound to connections in the dashboard (`0 bound` = not assigned yet). The `HTTPS_PROXY` route
+through the rotator works without any binding, so binding is optional.
+
+### 3.4 `patch-9router.js`
+
+9router's default cooldown for HTTP 429 is a short exponential backoff (2 s … 5 min), and
+there is no setting for it. An account whose free quota is gone (`Free allowance isn't
+available`) therefore gets retried every few minutes forever. The script runs after
+`npm install` on every boot and edits the bundled chunks under
+`node_modules/9router/app/.next-cli-build/server/**` (9router ships bundled JS, there is no
+loose `errorConfig.js`):
+
+- adds two text rules with a 12 h fixed cooldown (`ROUTER_QUOTA_COOLDOWN_MS`):
+  `allowance isn't available` and `free_tier_limit_reached`
+- raises the 429 backoff ceiling to 30 min (`ROUTER_MAX_BACKOFF_MS`)
+
+It is idempotent (`already=N`) and repairs an earlier malformed insertion if present.
+Logs: `[patch] done: repaired=0 patched=9 already=0 candidates=9`.
+
+---
+
+## 4. Startup command
 
 ### Option A — call the script (recommended)
 
 ```bash
-if [[ -d .git ]] && [[ {{AUTO_UPDATE}} == "1" ]]; then git pull; fi; /bin/bash /home/container/startup.sh
+if [[ -d .git ]] && [[ ${AUTO_UPDATE} == "1" ]]; then git pull; fi; /bin/bash /home/container/startup.sh
 ```
 
 One source of truth: edit `startup.sh`, restart, done. `AUTO_UPDATE=1` only matters if
@@ -204,7 +339,7 @@ NODE_PATH=/home/container/.9router/runtime/node_modules:/home/container/node_mod
 
 ---
 
-## 4. Login and forgot password
+## 5. Login and forgot password
 
 How auth works:
 
@@ -242,7 +377,7 @@ Same thing as the one-liner above — it deletes the stored hash so the fallback
 
 ---
 
-## 5. npm 12 install scripts
+## 6. npm 12 install scripts
 
 npm 12 blocks dependency install scripts unless they are allowlisted. The allowlist lives
 in `package.json`:
@@ -256,29 +391,40 @@ flag cannot be used in the startup command — put it in `package.json` instead.
 
 ---
 
-## 6. Data layout and backup
+## 7. Data layout and backup
 
 ```
 /home/container/.9router/
-├── db/data.sqlite      # settings, providers, API keys, combos
+├── db/data.sqlite      # settings, providers, API keys, combos, proxyPools
 ├── runtime/            # better-sqlite3 / sql.js installed by 9router postinstall
 └── jwt-secret          # generated if JWT_SECRET is not set
 ```
 
 Back up `.9router/` before any upgrade — it holds every provider token. The folder is
-ignored by git, so it is never pushed to the repo.
+ignored by git, so it is never pushed to the repo. The same goes for real credentials:
+keep your real `proxies.txt` and real `JWT_SECRET` / `INITIAL_PASSWORD` out of the repo.
 
 ---
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Console stuck on "Choose Interface" | `cli.js` menu waiting for keypresses | run `app/server.js` instead (section 3) |
-| `npm error code EALLOWSCRIPTS` | `--allow-scripts` used in a project install | allowlist in `package.json` (section 5) |
+| Console stuck on "Choose Interface" | `cli.js` menu waiting for keypresses | run `app/server.js` instead (section 4) |
+| `npm error code EALLOWSCRIPTS` | `--allow-scripts` used in a project install | allowlist in `package.json` (section 6) |
 | `npm warn install-scripts ... blocked` | package not in `allowScripts` | add it to `package.json` |
 | `[DB] better-sqlite3 unavailable` | `NODE_PATH` missing / runtime not installed | fix `NODE_PATH`, reinstall deps |
 | Login says *"Default password must be changed"* | no stored hash and `INITIAL_PASSWORD` unset | set it in `startup.sh` |
-| Password rejected after changing it in dashboard | hash exists, `INITIAL_PASSWORD` is ignored | reset (section 4) or use the new password |
+| Password rejected after changing it in dashboard | hash exists, `INITIAL_PASSWORD` is ignored | reset (section 5) or use the new password |
 | Dashboard shows empty data after deploy | `DATA_DIR` points to a new folder | point it back at the old `.9router` |
 | Logged out of every device after restart | `JWT_SECRET` changed | expected; log in again |
+| Upstream answers `403 ... network address not accepted` | provider blocks the server's shared IP | use the proxy layer (section 3), check `[rotator]` logs |
+| `[rotator] fixed proxies: 0/M passed TLS check` | proxies dead, or all MITM | replace entries in `proxies.txt` |
+| `[rotator] selftest ... tunnel:HTTP/1.1 502` | pool empty (all proxies failed / in cooldown) | check `proxies.txt` and the 402/407 answer from the provider |
+| `curl` through the proxy returns **402** | provider plan quota/bandwidth exhausted | wait for reset or upgrade the plan |
+| `curl` returns **407** | wrong proxy username/password | re-copy credentials from the provider dashboard |
+| `[ProxyFetch] Proxy failed, falling back to direct` | 9router's request through the proxy failed | check `[rotator] pool=N ok=X fail=Y`; set **Strict Proxy** on the pool to stop direct fallback |
+| `Segmentation fault (core dumped)` + `core.<pid>` files | Node crashed while destroying a TLS-wrapped socket | keep `ulimit -c 0` in `startup.sh`; rotator destroys TLS before the raw socket |
+| `[patch] errorConfig.js not found` | 9router ships bundled JS | expected — the script patches the chunks under `.next-cli-build` instead |
+| `SyntaxError: Unexpected token '{'` after patching | malformed insertion in a chunk | rerun `patch-9router.js` (it repairs the fragment); worst case delete `node_modules/9router` and restart to reinstall |
+| Proxy Pool shows `0 bound` | pool row exists but no connection is assigned | bind it in the dashboard, or rely on the rotator (`HTTPS_PROXY`) which needs no binding |
