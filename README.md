@@ -234,17 +234,25 @@ sends outgoing provider calls through a proxy list:
 One entry per line. Blank lines and `#` comments are ignored.
 
 ```
-# host:port:user:pass
+# host:port:user:pass — the only form the rotator understands
 p.webshare.io:80:your-rotate-user:your-rotate-password
+# a second account on the same host:port is a separate entry
+p.webshare.io:80:your-second-rotate-user:your-second-password
 # host:port (no auth)
 10.0.0.5:8080
-# or a full URL
-http://user:pass@10.0.0.6:8080
 ```
 
-A **rotating endpoint** (one host that rotates the exit IP per request, e.g. `p.webshare.io:80`
-with a `-rotate` username) is recommended: the file never needs editing when the provider
-swaps its IP pool.
+Same `host:port` with a different username/password is fine: every line is its own pool
+entry, the rotator round-robins over them, and `sync-proxies-to-db.js` matches duplicates on
+the full URL (`http://user:pass@host:port`), not on the host.
+
+Do **not** write the `http://user:pass@host:port` URL form in `proxies.txt`: the rotator
+parses lines as `host:port:user:pass`, so a URL line yields a `NaN` port and every tunnel
+fails (`[rotator] unhandled: Port should be >= 0 and < 65536. Received type number (NaN)`).
+
+A **rotating endpoint** (one host that rotates the exit IP per request, e.g. Webshare's
+`p.webshare.io:80` with a `-rotate` username) is recommended: the file never needs editing
+when the provider swaps its IP pool.
 
 With several entries the rotator does **round-robin** — consecutive requests leave through
 different proxies, so per-IP rate limits are spread out.
@@ -256,7 +264,7 @@ A tiny local HTTP proxy (HTTP + `CONNECT`):
 - listens on `127.0.0.1:8899` (override with `ROTATOR_PORT`), no auth needed from localhost
 - reads the proxy list from `ROTATOR_PROXY_FILE`, reloads it on every refresh (`ROTATOR_REFRESH_MS`, default 10 min)
 - on boot (and on every refresh) does a real TLS handshake through each proxy and drops any
-  that fail or MITM the traffic (self-signed cert)
+  that fails or MITM the traffic (self-signed cert)
 - a proxy that fails a tunnel goes into a cooldown (`ROTATOR_COOLDOWN_MS`, default 60 s)
 - every `CONNECT` tries up to `ROTATOR_ATTEMPTS` proxies (default 6) before returning 502
 - logs `[rotator] fixed proxies: N/M passed TLS check`, `[rotator] selftest #1 http:HTTP/1.1 200 OK`
@@ -284,8 +292,11 @@ reads `proxies.txt`, converts each line to `http://user:pass@host:port` and inse
 that are not there yet (duplicates are skipped):
 
 ```json
-{ "name": "p.webshare.io", "url": "http://user:pass@p.webshare.io:80", "noProxy": "localhost,127.0.0.1,.internal", "strict": true, "active": true }
+{ "name": "p.webshare.io", "url": "http://user:pass@p.webshare.io:80", "proxyUrl": "http://user:pass@p.webshare.io:80", "noProxy": "localhost,127.0.0.1,.internal", "strict": true, "active": true }
 ```
+
+Duplicates are checked with `instr(data, url) > 0` against the full URL, so several accounts
+on the same `host:port` each get their own row.
 
 It logs `[syncproxy] done: added=N skipped=M`. A pool row is only used by 9router after it is
 bound to connections in the dashboard (`0 bound` = not assigned yet). The `HTTPS_PROXY` route
