@@ -1,6 +1,5 @@
-# One proxy per line: host:port:user:pass
-# (host:port and http://user:pass@host:port are accepted too)
-#
-# Example below: a rotating endpoint — the exit IP changes per request on the provider side,
-# so this file does not need editing when the provider swaps its IP pool.
+# Webshare rotating proxy endpoint — one "host:port:user:pass" per line, edit freely.
+# IP rotates per request on Webshare's side, so list stays valid even if proxies are replaced.
+# Same host:port with a different user = a separate pool entry (one line per account).
 p.webshare.io:80:your-rotate-user:your-rotate-password
+p.webshare.io:80:your-second-rotate-user:your-second-password

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// sync-proxies-to-db.js — import proxies from proxies.txt into 9router's proxy pool table.
-// Runs once on boot (before 9router starts), idempotent: existing entries are skipped.
+// sync-proxies-to-db.js — import proxies from proxies.txt into 9router's proxy_pools table.
+// Runs once on boot (before 9router starts), idempotent: existing URLs are skipped.
 // Accepts "host:port:user:pass", "host:port", or "http://user:pass@host:port".
 const fs = require('fs');
 const crypto = require('crypto');
@@ -66,6 +66,14 @@ console.log(
 );
 
 const find = (re) => cols.find((c) => re.test(c.name));
+const cUrl = find(/url/i);
+const cName = find(/name/i);
+const cNoProxy = find(/no.?proxy|bypass/i);
+const cActive = find(/active|enabled/i);
+const cStrict = find(/strict/i);
+const cId = find(/^id$/i);
+const cCreated = find(/created/i);
+
 const cData = find(/^data$/i);
 let added = 0;
 let skipped = 0;
@@ -75,8 +83,8 @@ if (cData) {
   for (const url of urls) {
     const name = new URL(url).hostname;
     const exists = db
-      .prepare(`SELECT 1 FROM "${table}" WHERE "${cData.name}" LIKE ?`)
-      .get(`%${url.split('@').pop()}%`);
+      .prepare(`SELECT 1 FROM "${table}" WHERE instr("${cData.name}", ?) > 0`)
+      .get(url);
     if (exists) {
       skipped++;
       continue;
